@@ -1,0 +1,14 @@
+# Never commit personal data
+.env
+.env.*
+*.key
+*.wav
+*.m4a
+*.log
+*.plist
+voiceprint*
+# Builds and models
+.build/
+build/
+*.mlmodelc/
+.DS_Store

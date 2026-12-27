@@ -1,0 +1,1733 @@
+diff --git a/Package@swift-6.2.swift b/Package@swift-6.2.swift
+index 0c95629..643330d 100644
+--- a/Package@swift-6.2.swift
++++ b/Package@swift-6.2.swift
+@@ -16,7 +16,7 @@ let package = Package(
+         // Pinned to the commit that adds the 2.0 v5 decoder with precomputed cross-attention K/V (#1237),
+         // on top of the v3 encoder / v4 decoder `x * x` re-exports (#1242) of v0.18.7.
+         .package(url: "https://github.com/FluidInference/FluidAudio.git", revision: "e2097ea7cca9e1457c927d16e3aea97053f0e3b0",
+-                 traits: []),
++                 traits: ["TTS", "NemoTextProcessing"]),
+     ],
+     targets: [
+         // Pure logic: action language, Claude stream protocol, prompt, agent loop. No AppKit.
+diff --git a/Sources/Glide/App/AppDelegate.swift b/Sources/Glide/App/AppDelegate.swift
+index b77b085..b8ed4bc 100644
+--- a/Sources/Glide/App/AppDelegate.swift
++++ b/Sources/Glide/App/AppDelegate.swift
+@@ -57,6 +57,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+         let arguments = CommandLine.arguments
+         Self.loadAppNotes()
+ 
++        if arguments.contains("--voice-id") { // Only compares the given sound files.
++            Task { exit(await VoiceID.compare(files: Array(arguments.drop { $0 != "--voice-id" }.dropFirst()))) }
++            return
++        }
++
++        if let text = DebugOptions.value(after: "--say", in: arguments), let path = arguments.last {
++            Task { exit(await NaturalVoice.say(text, to: path)) }
++            return
++        }
++
+         #if !DEBUG
+         // The debug modes act with the app's own Accessibility and Screen Recording permissions and use the
+         // saved keys, so a release build never runs them: any process could otherwise launch the app with
+@@ -157,10 +167,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+         panel.setModel(settings.model)
+ 
+         agent.onPhaseChange = { [weak self] phase in self?.agentPhaseChanged(phase) }
++        uiFanout.onReply = { [weak self] in self?.jarvis.replied($0) }
+         uiFanout.onTaskStarted = { [weak self] in self?.taskStarted() }
+ 
+         wireSpeech()
+         prepareVoiceModelIfVoiceIsUsed()
++        jarvis.start()
+         wireActivityMonitor()
+         registerHotKey()
+         observeSettings()
+@@ -431,6 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+     // MARK: Agent state
+ 
+     private func agentPhaseChanged(_ phase: AgentPhase) {
++        log.info("Phase: \(String(describing: phase), privacy: .public)")
+         activity.agentActive = phase.isBusy
+         statusItem?.setBusy(phase.isBusy)
+         overlay.setWorking(phase.isBusy && phase != .paused)
+@@ -465,8 +478,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+ 
+     // MARK: Voice
+ 
++    private lazy var jarvis = JarvisMode(
++        settings: settings, speech: speech, speaker: speaker,
++        say: { [weak self] in self?.uiFanout.agentSaid($0) },
++        note: { [weak self] in self?.panel.agentActivity($0) },
++        setListening: { [weak self] in self?.panel.setListening($0) },
++        showError: { [weak self] in self?.panel.agentError($0) },
++        stopTask: { [weak self] in
++            guard let self, self.agent.phase.isBusy else { return }
++            self.stopTask()
++        },
++        submit: { [weak self] in
++            self?.panel.setLiveTranscript(nil)
++            self?.panel.voiceCommitted($0)
++            self?.submitToAgent($0, source: .voice)
++        })
++
+     private func wireSpeech() {
+         speech.onPartial = { [weak self] text in
++            if let self, self.settings.jarvisMode, !self.jarvis.shouldShow(text) {
++                self.panel.setLiveTranscript(nil)
++                return
++            }
+             self?.panel.setLiveTranscript(text.isEmpty ? nil : text)
+         }
+         speech.onUtterance = { [weak self] text in
+@@ -477,10 +510,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+             self.panel.voiceCommitted(trimmed)
+             self.submitToAgent(trimmed, source: .voice)
+         }
+-        speech.onLevel = { [weak self] level in self?.panel.setVoiceLevel(level) }
++        speech.onLevel = { [weak self] level in
++            guard let self else { return }
++            // Always listening: animating the meter all day costs a lot of drawing for nothing.
++            if self.settings.jarvisMode, !self.jarvis.isAwaitingWords { return }
++            self.panel.setVoiceLevel(level)
++        }
+         speech.onError = { [weak self] message in
+             guard let self else { return }
+             self.panel.setListening(false)
++            if self.jarvis.recover() { return }
+             self.panel.agentError(message)
+         }
+     }
+@@ -494,6 +533,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+     }
+ 
+     private func toggleVoice() {
++        if settings.jarvisMode {
++            jarvis.toggle()
++            return
++        }
+         if speech.isListening {
+             // Send what was heard but not yet committed (the user may click off right after speaking).
+             speech.stopAndCommit()
+@@ -539,7 +582,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+ 
+     private func registerHotKey() {
+         hotKey?.unregister()
+-        hotKey = GlobalHotKey(preset: settings.hotKey) { [weak self] in self?.togglePanel() }
++        hotKey = GlobalHotKey(preset: settings.hotKey) { [weak self] in
++            guard let self else { return }
++            if self.settings.jarvisMode {
++                self.panel.show()
++                self.jarvis.call()
++            } else {
++                self.togglePanel()
++            }
++        }
+         if hotKey == nil {
+             log.error("Could not register global shortcut \(self.settings.hotKey.displayName, privacy: .public)")
+             panel.agentError("The shortcut \(settings.hotKey.displayName) is used by another app. Pick another one in Settings.")
+@@ -884,14 +935,24 @@ final class AgentUIFanout: AgentUI {
+     func agentPhaseChanged(_ phase: AgentPhase) { panel.agentPhaseChanged(phase) }
+     func agentActivity(_ text: String?) { panel.agentActivity(text) }
+ 
++    var onReply: ((String) -> Void)?
++
+     func agentSaid(_ text: String) {
+         panel.agentSaid(text)
+-        // Don't talk over the microphone: the recognizer would transcribe our own voice.
+-        if !speech.isListening { speaker.speak(text) }
++        onReply?(text)
++        // Don't talk over the microphone on loudspeakers: the recognizer would transcribe our own voice.
++        // In Jarvis mode it ignores itself, since replies never say the name.
++        if !speech.isListening || HeadphoneOutput.isActive || AppSettings.shared.jarvisMode { speaker.speak(text) }
+     }
+ 
+     func agentError(_ text: String) { panel.agentError(text) }
+-    func agentConfirm(_ question: String) async -> Bool { await panel.agentConfirm(question) }
++    func agentConfirm(_ question: String) async -> Bool {
++        if AppSettings.shared.autoApprove {
++            panel.agentActivity("Auto-approved: \(question)")
++            return true
++        }
++        return await panel.agentConfirm(question)
++    }
+     func agentMetrics(_ metrics: TurnMetrics) { panel.agentMetrics(metrics) }
+ 
+     func agentTaskStarted(_ instruction: String) {
+diff --git b/Sources/Glide/App/JarvisMode.swift b/Sources/Glide/App/JarvisMode.swift
+new file mode 100644
+index 0000000..dd058b2
+--- /dev/null
++++ b/Sources/Glide/App/JarvisMode.swift
+@@ -0,0 +1,420 @@
++import AppKit
++import AVFoundation
++import Combine
++import GlideCore
++import os
++
++/// Keeps the microphone on and passes on only requests that say "Jarvis" (and, once the user's voice has
++/// been learned, only the user's). Everything else is dropped on this Mac: no model sees it.
++@MainActor
++final class JarvisMode {
++    private enum State {
++        case waiting
++        /// "Jarvis" was said alone: the next words until the date are the request.
++        case called(until: Date)
++        case learning(samples: [[Float]], until: Date)
++    }
++
++    private static let samplesNeeded = 4
++
++    private let settings: AppSettings
++    private let speech: SpeechListener
++    private let speaker: ReplySpeaker
++    private let say: (String) -> Void
++    private let note: (String) -> Void
++    private let setListening: (Bool) -> Void
++    private let showError: (String) -> Void
++    private let stopTask: () -> Void
++    private let submit: (String) -> Void
++    private let log = Logger(subsystem: "app.glide", category: "jarvis")
++
++    private var state = State.waiting
++    private var wantsListening = false
++
++    /// The request sent last, so words that follow right after it can be added to it.
++    private var lastRequest: (text: String, at: Date, additions: Int)?
++    /// The words being heard now carry on the request just sent.
++    private var isContinuing = false
++    private var stoppedForContinuation = false
++    private var hadWords = false
++    /// These words arrived while a reply played on loudspeakers: probably the reply itself.
++    private var overheardReply = false
++    private var lastReply: (text: String, at: Date)?
++    /// Requests don't need the name; `AddresseeCheck` judges what was meant for the assistant.
++    private var isOpen: Bool { settings.openListening && AddresseeCheck.isAvailable }
++    /// New words this soon after a request was sent belong to it.
++    private static let continuationWindow: TimeInterval = 3
++    private static let maxAdditions = 4
++    private var watchdog: Task<Void, Never>?
++    private var retry: Task<Void, Never>?
++    private var tail: Task<Void, Never>?
++    private var cancellables: Set<AnyCancellable> = []
++
++    init(settings: AppSettings, speech: SpeechListener, speaker: ReplySpeaker, say: @escaping (String) -> Void,
++         note: @escaping (String) -> Void, setListening: @escaping (Bool) -> Void,
++         showError: @escaping (String) -> Void, stopTask: @escaping () -> Void, submit: @escaping (String) -> Void) {
++        self.settings = settings
++        self.speech = speech
++        self.speaker = speaker
++        self.say = say
++        self.note = note
++        self.setListening = setListening
++        self.showError = showError
++        self.stopTask = stopTask
++        self.submit = submit
++    }
++
++    /// Follows the setting: on starts listening right away, off goes back to the microphone button.
++    func start() {
++        settings.$jarvisMode.removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] on in
++            self?.modeChanged(on)
++        }.store(in: &cancellables)
++        // The microphone session doesn't survive sleep reliably: start a new one.
++        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
++            .receive(on: DispatchQueue.main)
++            .sink { [weak self] _ in
++                guard let self, self.settings.jarvisMode, self.wantsListening else { return }
++                self.speech.stop()
++                self.listen(after: 2)
++            }.store(in: &cancellables)
++    }
++
++    /// The microphone can go silent without an error (Bluetooth): start it again when nothing arrives.
++    private func watchMicrophone() {
++        watchdog?.cancel()
++        watchdog = Task { [weak self] in
++            var deafChecks = 0
++            var tick = 0
++            while !Task.isCancelled {
++                try? await Task.sleep(for: .seconds(4))
++                guard let self, !Task.isCancelled else { return }
++                tick += 1
++                let silentFor = Date().timeIntervalSince(self.speech.lastTextAt)
++                if tick % 4 == 0 {
++                    self.log.info("Mic level \(self.speech.takePeakLevel(), privacy: .public), last words \(Int(silentFor), privacy: .public) s ago")
++                }
++                // Voices are audible but no words come: the recognizer is stuck. Start it again.
++                deafChecks = self.speech.heardVoice(within: 2) && silentFor > 25 && !self.isAwaitingWords ? deafChecks + 1 : 0
++                if deafChecks >= 3, self.wantsListening, self.speech.isListening {
++                    self.log.error("Hearing sound but no words: restarting recognition")
++                    self.speech.stop()
++                    self.listen(after: 0.5)
++                    return
++                }
++                guard self.wantsListening, self.speech.isListening,
++                      Date().timeIntervalSince(self.speech.lastAudioAt) > 8 else { continue }
++                self.log.error("No sound from the microphone: restarting it")
++                self.speech.stop()
++                self.listen(after: 0.5)
++            }
++        }
++    }
++
++    /// Saying the name over a reply silences it.
++    private func interruptIfNeeded(_ text: String) {
++        guard speaker.isSpeaking else { return }
++        if WakeWord.hasName(text) { speaker.stop() }
++    }
++
++    /// It asked something: the answer doesn't need the name. Not on loudspeakers, where it would hear itself.
++    func replied(_ text: String) {
++        lastReply = (text, Date())
++        if isOpen { return } // The answer is judged like everything else.
++        guard settings.jarvisMode, HeadphoneOutput.isActive, case .waiting = state,
++              text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") else { return }
++        // Time to speak the question, then to answer it.
++        state = .called(until: Date().addingTimeInterval(Double(text.count) / 14 + 12))
++        log.info("Asked a question: waiting for the answer")
++    }
++
++    private func modeChanged(_ on: Bool) {
++        state = .waiting
++        if on {
++            speech.shouldDeliver = { [weak self] in self?.isRelevant($0) ?? false }
++            speech.onSpoken = { [weak self] in self?.heard($0, apple: $1, audio: $2) }
++            speech.pauseAfter = { [weak self] text, normal in
++                self.map { $0.isAddressed(text) || $0.isOpen } == true ? WakeWord.pause(after: text, normal: normal) : max(normal, 0.9)
++            }
++            // Longer requests wait for real quiet; noise can't hold back a short one for long.
++            speech.holdAfter = { [weak self] text in
++                guard self.map({ $0.isAddressed(text) || $0.isOpen }) == true else { return 0.3 }
++                return text.split(separator: " ").count > 5 ? 2.0 : 0.6
++            }
++            VoiceID.shared.prepare()
++            NaturalVoice.shared.prepare()
++            if isOpen { AddresseeCheck.prepare() }
++            wantsListening = true
++            listen(after: 0)
++        } else {
++            speech.shouldDeliver = nil
++            speech.onSpoken = nil
++            speech.pauseAfter = nil
++            speech.holdAfter = nil
++            if wantsListening { mute() }
++        }
++    }
++
++    /// The shortcut: same as saying the name, for when the room is loud. Pressing again sends what was
++    /// said so far right away, or cancels when nothing was.
++    func call() {
++        let pending = speech.pendingText
++        if speech.isListening, !pending.isEmpty, isAddressed(pending) {
++            log.info("Sent by shortcut")
++            speech.commitNow()
++            return
++        }
++        speaker.stop()
++        if case .called(let until) = state, until > Date() {
++            state = .waiting
++            note("Cancelled")
++            return
++        }
++        if speech.isListening {
++            speech.startOver()
++        } else {
++            wantsListening = true
++            listen(after: 0)
++        }
++        state = .called(until: Date().addingTimeInterval(12))
++        log.info("Called by shortcut")
++        NSSound(named: "Pop")?.play()
++    }
++
++    func toggle() {
++        if wantsListening { mute() } else { wantsListening = true; listen(after: 0) }
++    }
++
++    private func mute() {
++        wantsListening = false
++        retry?.cancel()
++        state = .waiting
++        speech.stop()
++        setListening(false)
++    }
++
++    /// Listening stopped by itself. True when it will be started again.
++    func recover() -> Bool {
++        guard settings.jarvisMode, wantsListening else { return false }
++        listen(after: 5)
++        return true
++    }
++
++    private func listen(after seconds: Double) {
++        retry?.cancel()
++        retry = Task { [weak self] in
++            if seconds > 0 { try? await Task.sleep(for: .seconds(seconds)) }
++            guard let self, !Task.isCancelled, self.wantsListening, !self.speech.isListening else { return }
++            do {
++                try await self.speech.start()
++                self.watchMicrophone()
++                self.setListening(self.speech.isListening)
++                self.log.info("Listening for the name")
++            } catch {
++                guard !Task.isCancelled else { return }
++                self.setListening(false)
++                self.log.error("Couldn't listen: \(error.localizedDescription, privacy: .public)")
++                if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
++                    self.listen(after: 10)
++                } else {
++                    self.wantsListening = false
++                    self.showError(error.localizedDescription)
++                }
++            }
++        }
++    }
++
++    // MARK: What was said
++
++    /// A request is expected right now.
++    var isAwaitingWords: Bool {
++        switch state {
++        case .waiting: return false
++        case .called(let until), .learning(_, let until): return until > Date()
++        }
++    }
++
++    private func isRelevant(_ text: String) -> Bool {
++        if isAwaitingWords || isContinuing || WakeWord.mightContain(text) { return true }
++        // A single word only means something as an answer or as "stop".
++        return isOpen && (text.split(separator: " ").count >= 2 || WakeWord.isStop(text) || askedQuestion)
++    }
++
++    /// How long after the last request or reply the user is still taken to be in conversation.
++    private static let conversationWindow: TimeInterval = 60
++
++    /// The exchange going on right now; nil once it has been quiet for a while.
++    private var recent: AddresseeCheck.Recent? {
++        guard let lastRequest else { return nil }
++        let reply = lastReply.flatMap { $0.at >= lastRequest.at ? $0 : nil }
++        guard Date().timeIntervalSince(reply?.at ?? lastRequest.at) < Self.conversationWindow else { return nil }
++        return AddresseeCheck.Recent(request: lastRequest.text, reply: reply?.text ?? "")
++    }
++
++    private var askedQuestion: Bool {
++        recent?.reply.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?") ?? false
++    }
++
++    /// On loudspeakers the microphone hears the reply too.
++    private func isOwnReply(_ text: String) -> Bool {
++        guard !HeadphoneOutput.isActive, let lastReply, Date().timeIntervalSince(lastReply.at) < 60 else { return false }
++        let said = Set(TranscriptWords.split(lastReply.text)), heard = TranscriptWords.split(text)
++        guard !heard.isEmpty else { return false }
++        return Double(heard.filter(said.contains).count) / Double(heard.count) >= 0.7
++    }
++
++    private func isAddressed(_ text: String) -> Bool { isAwaitingWords || isContinuing || WakeWord.match(text) != nil }
++
++    /// Other people's conversations don't show in the bar.
++    func shouldShow(_ text: String) -> Bool {
++        interruptIfNeeded(text)
++        trackSpeaking(text)
++        return isAddressed(text)
++    }
++
++    /// Follows the live words: keeps the window open while the user talks, and notices when they carry
++    /// on after their request was already sent.
++    private func trackSpeaking(_ text: String) {
++        guard !text.isEmpty else { hadWords = false; return }
++        if speaker.isSpeaking, !HeadphoneOutput.isActive { overheardReply = true }
++        let isStart = !hadWords
++        hadWords = true
++        if isStart, isOpen { // Again even if loaded before: it may have gone cold.
++            AddresseeCheck.discard()
++            AddresseeCheck.prepare(inConversation: recent != nil)
++        }
++        if case .called(let until) = state, until > Date() {
++            state = .called(until: max(until, Date().addingTimeInterval(8)))
++            return
++        }
++        if isStart, case .waiting = state, let last = lastRequest, last.additions < Self.maxAdditions,
++           Date().timeIntervalSince(last.at) < Self.continuationWindow,
++           !speaker.isSpeaking || HeadphoneOutput.isActive { // On loudspeakers it may be hearing itself.
++            isContinuing = true
++        }
++        // Really talking, not a cough: don't act or answer on half of it.
++        if isContinuing, !stoppedForContinuation, WakeWord.match(text) == nil, text.split(separator: " ").count >= 3 {
++            stoppedForContinuation = true
++            log.info("Still talking: holding the task")
++            speaker.stop()
++            stopTask()
++        }
++    }
++
++    private func heard(_ text: String, apple: String, audio: [Float]?) {
++        let previous = tail
++        let continuing = isContinuing
++        let stopped = stoppedForContinuation
++        isContinuing = false
++        stoppedForContinuation = false
++        let echo = overheardReply
++        overheardReply = false
++        tail = Task { [weak self] in
++            await previous?.value
++            await self?.handle(text, apple: apple, audio: audio, continuing: continuing, stopped: stopped, echo: echo)
++        }
++    }
++
++    private func handle(_ text: String, apple: String, audio: [Float]?, continuing: Bool, stopped: Bool, echo: Bool) async {
++        guard settings.jarvisMode else { return }
++        if case .learning(let samples, let until) = state {
++            if until > Date() { await learn(samples, audio: audio, until: until); return }
++            state = .waiting
++            say("I didn't hear enough to learn your voice. Say my name and learn my voice to try again.")
++            return
++        }
++
++        var match = WakeWord.match(text) ?? WakeWord.match(apple)
++        // "Jarvis" was just said in the user's voice: the request after it isn't checked again, since
++        // a couple of words are too short to judge.
++        var isFollowUp = false
++        if case .called(let until) = state, until > Date() {
++            isFollowUp = true
++            if match == nil { match = .command(text) }
++        }
++        if match == nil, continuing, let last = lastRequest {
++            if WakeWord.isStop(text) {
++                match = .command(text)
++            } else if isOpen, await !AddresseeCheck.isForAssistant(text, recent: .init(request: last.text, reply: "")) {
++                log.info("Not part of the request: \(text.split(separator: " ").count, privacy: .public) words")
++                if stopped { submit(last.text) } // It was held for nothing: carry on.
++                return
++            } else if stopped || text.split(separator: " ").count >= 2 {
++                let whole = last.text + " " + text
++                lastRequest = (whole, Date(), last.additions + 1)
++                speaker.stop()
++                log.info("Added \(text.split(separator: " ").count, privacy: .public) words to the request")
++                submit(whole)
++                return
++            }
++        }
++        if match == nil, isOpen, !echo, !isOwnReply(text) {
++            if WakeWord.isStop(text) {
++                match = .command(text)
++            } else {
++                let started = Date()
++                let context = recent
++                let isForMe = await AddresseeCheck.isForAssistant(text, recent: context)
++                log.info("Meant for me: \(isForMe, privacy: .public)\(context == nil ? "" : " (in conversation)", privacy: .public), \(text.split(separator: " ").count, privacy: .public) words, judged in \(Date().timeIntervalSince(started), format: .fixed(precision: 2), privacy: .public) s")
++                if isForMe {
++                    if AddresseeCheck.needsName(text) {
++                        note("Say “Jarvis” first to delete or pay for something")
++                    } else {
++                        match = .command(text)
++                    }
++                }
++            }
++        }
++        guard let match else {
++            log.info("Ignored: not addressed by name")
++            return
++        }
++
++        // Anyone may stop it; everything else needs the user's voice once it is known.
++        if case .command(let command) = match, WakeWord.isStop(command) {
++            state = .waiting
++            lastRequest = nil
++            speaker.stop()
++            stopTask()
++            return
++        }
++        if !isFollowUp, settings.onlyMyVoice, VoiceID.shared.isEnrolled, await !VoiceID.shared.isUser(audio) {
++            note("Ignored: that didn't sound like you")
++            return
++        }
++        switch match {
++        case .called:
++            state = .called(until: Date().addingTimeInterval(9))
++            log.info("Called: waiting for the request")
++            // A short sound, not words: people go straight on with the request.
++            NSSound(named: "Pop")?.play()
++        case .command(let command) where WakeWord.isLearnVoice(command):
++            state = .learning(samples: [], until: Date().addingTimeInterval(120))
++            say("Ready to learn your voice. Please say four sentences, about three seconds each, and pause after each one.")
++        case .command(let command):
++            state = .waiting
++            speaker.stop()
++            log.info("Request sent: \(command.split(separator: " ").count, privacy: .public) words")
++            lastRequest = (command, Date(), 0)
++            submit(command)
++        }
++    }
++
++    private func learn(_ samples: [[Float]], audio: [Float]?, until: Date) async {
++        // On loudspeakers its own voice must not end up in the voiceprint.
++        if speaker.isSpeaking, !HeadphoneOutput.isActive { return }
++        guard let audio, let sample = await VoiceID.shared.embed(audio, minimumSeconds: 1.2) else {
++            note("A little longer, please")
++            return
++        }
++        let all = samples + [sample]
++        guard all.count >= Self.samplesNeeded else {
++            state = .learning(samples: all, until: until)
++            note("Learning your voice: \(all.count) of \(Self.samplesNeeded)")
++            NSSound(named: "Tink")?.play()
++            return
++        }
++        state = .waiting
++        VoiceID.shared.save(all)
++        say("Voice profile complete. From now on, I answer only to you.")
++    }
++}
+diff --git a/Sources/Glide/Contracts/AppSettings.swift b/Sources/Glide/Contracts/AppSettings.swift
+index 1d6782b..6c9e6a4 100644
+--- a/Sources/Glide/Contracts/AppSettings.swift
++++ b/Sources/Glide/Contracts/AppSettings.swift
+@@ -206,6 +206,16 @@ final class AppSettings: ObservableObject {
+     @Published var pauseOnUserInput: Bool { didSet { defaults.set(pauseOnUserInput, forKey: Keys.pauseOnInput) } }
+     /// Simple requests ("open Safari", "new tab") run at once, without a model turn.
+     @Published var instantCommands: Bool { didSet { defaults.set(instantCommands, forKey: Keys.instantCommands) } }
++    /// Answer every confirmation with yes, without asking. Off by default.
++    @Published var autoApprove: Bool { didSet { defaults.set(autoApprove, forKey: Keys.autoApprove) } }
++    /// Always listening, acting only on requests that say "Jarvis"; replies in a British voice.
++    @Published var jarvisMode: Bool { didSet { defaults.set(jarvisMode, forKey: Keys.jarvisMode) } }
++    /// In Jarvis mode, also act on requests without the name when an on-device check finds they are meant for it.
++    @Published var openListening: Bool { didSet { defaults.set(openListening, forKey: Keys.openListening) } }
++    /// Listen through the Mac's microphone even when headphones are connected.
++    @Published var useMacMicrophone: Bool { didSet { defaults.set(useMacMicrophone, forKey: Keys.useMacMicrophone) } }
++    /// In Jarvis mode, ignore other people's voices once the user's voice has been learned.
++    @Published var onlyMyVoice: Bool { didSet { defaults.set(onlyMyVoice, forKey: Keys.onlyMyVoice) } }
+     @Published var hasCompletedOnboarding: Bool { didSet { defaults.set(hasCompletedOnboarding, forKey: Keys.onboarded) } }
+ 
+     init(defaults: UserDefaults = .standard) {
+@@ -232,6 +242,11 @@ final class AppSettings: ObservableObject {
+         keepAnnotations = defaults.object(forKey: Keys.keepAnnotations) as? Bool ?? true
+         pauseOnUserInput = defaults.object(forKey: Keys.pauseOnInput) as? Bool ?? true
+         instantCommands = defaults.object(forKey: Keys.instantCommands) as? Bool ?? true
++        autoApprove = defaults.bool(forKey: Keys.autoApprove)
++        jarvisMode = defaults.bool(forKey: Keys.jarvisMode)
++        openListening = defaults.bool(forKey: Keys.openListening)
++        useMacMicrophone = defaults.bool(forKey: Keys.useMacMicrophone)
++        onlyMyVoice = defaults.object(forKey: Keys.onlyMyVoice) as? Bool ?? true
+         hasCompletedOnboarding = defaults.bool(forKey: Keys.onboarded)
+     }
+ 
+@@ -408,6 +423,11 @@ final class AppSettings: ObservableObject {
+         static let keepAnnotations = "keepAnnotations"
+         static let pauseOnInput = "pauseOnUserInput"
+         static let instantCommands = "instantCommands"
++        static let autoApprove = "autoApprove"
++        static let jarvisMode = "jarvisMode"
++        static let openListening = "openListening"
++        static let useMacMicrophone = "useMacMicrophone"
++        static let onlyMyVoice = "onlyMyVoice"
+         static let onboarded = "hasCompletedOnboarding"
+     }
+ }
+diff --git b/Sources/Glide/System/AddresseeCheck.swift b/Sources/Glide/System/AddresseeCheck.swift
+new file mode 100644
+index 0000000..61c91e4
+--- /dev/null
++++ b/Sources/Glide/System/AddresseeCheck.swift
+@@ -0,0 +1,110 @@
++import Foundation
++#if canImport(FoundationModels)
++import FoundationModels
++#endif
++
++/// Decides whether something overheard was meant for the assistant or for someone else in the room.
++/// Uses Apple's on-device language model, so nothing said nearby leaves this Mac to be judged.
++/// Anything unclear, or a failure, counts as not meant for the assistant.
++enum AddresseeCheck {
++    /// What the assistant and the user last said to each other, if that was moments ago.
++    struct Recent: Sendable { let request: String; let reply: String }
++
++    static var isAvailable: Bool {
++        #if canImport(FoundationModels)
++        if #available(macOS 26, *) { return SystemLanguageModel.default.isAvailable }
++        #endif
++        return false
++    }
++
++    /// Nothing was said to the assistant lately.
++    private static let coldRules = """
++        A voice assistant controls the user's Mac. Its microphone hears everything in the room: requests to the \
++        assistant, the user chatting with friends or on the phone, and TV. Decide who one overheard sentence is \
++        meant for. People talk casually, ramble and make speech-recognition errors.
++        Answer "assistant" when the sentence asks for something done on a computer or online, or asks a question \
++        an AI could answer: apps, websites, tabs, files, clicking, typing, searching, video, music, volume, \
++        messages, notes, facts, help with work, what is on the screen. Casual phrasing counts: "I want you to", \
++        "can you", "let's", "I need", "why is it not".
++        Answer "other" for talk between people: someone's life, plans, feelings or day, gossip and stories, \
++        reactions, TV dialogue, physical errands, and meaningless fragments.
++        Examples:
++        "open YouTube and search for lofi music" -> assistant
++        "can you text Anna that I'm on my way" -> assistant
++        "okay so I want you to go on Chrome and find me some cheap shoes" -> assistant
++        "scroll up a little" -> assistant
++        "turn the sound down" -> assistant
++        "are you coming tonight" -> other
++        "what are you up to this weekend" -> other
++        "pass me the charger" -> other
++        "yeah I told him that already" -> other
++        """
++
++    /// The user is in the middle of working with the assistant.
++    private static let conversationRules = """
++        A user is in the middle of a spoken conversation with a voice assistant that controls their Mac. You get \
++        the last exchange and the next sentence heard. Most sentences now are for the assistant, but the user may \
++        turn to a friend, take a call, or a TV may be on.
++        Answer "assistant" for anything that could be said to the assistant: a request, question, answer, \
++        correction, complaint, feedback or thanks about what it is doing, or a change of mind.
++        Answer "other" only when it is clearly for another person or from a TV: someone's life, plans, food, \
++        feelings or day, gossip and stories about people, greeting a friend, physical errands.
++        Examples:
++        "no not that one the other tab" -> assistant
++        "why did you do that" -> assistant
++        "yes go ahead" -> assistant
++        "that's wrong try again" -> assistant
++        "it's still not working" -> assistant
++        "bro are you hungry" -> other
++        "she told me she's not coming" -> other
++        "can you pass me the water" -> other
++        """
++
++    /// The session loaded ahead for the next sentence (a `LanguageModelSession`).
++    @MainActor private static var warm: Any?
++    @MainActor private static var warmIsConversation = false
++
++    /// Loads the model while someone is still talking: it goes cold between sentences, which costs over a second.
++    @MainActor static func prepare(inConversation: Bool = false) {
++        #if canImport(FoundationModels)
++        if #available(macOS 26, *), isAvailable, warm == nil {
++            let session = LanguageModelSession(model: SystemLanguageModel(guardrails: .permissiveContentTransformations), instructions: inConversation ? conversationRules : coldRules)
++            session.prewarm()
++            warm = session
++            warmIsConversation = inConversation
++        }
++        #endif
++    }
++
++    @MainActor static func discard() { warm = nil }
++
++    @MainActor static func isForAssistant(_ text: String, recent: Recent? = nil) async -> Bool {
++        #if canImport(FoundationModels)
++        if #available(macOS 26, *), isAvailable {
++            let inConversation = recent != nil
++            let ready = warmIsConversation == inConversation ? warm as? LanguageModelSession : nil
++            let session = ready ?? LanguageModelSession(
++                model: SystemLanguageModel(guardrails: .permissiveContentTransformations), instructions: inConversation ? conversationRules : coldRules)
++            warm = nil // Each sentence is judged alone.
++            var prompt = "\"\(text.prefix(600))\" ->"
++            if let recent {
++                prompt = """
++                    User asked the assistant: "\(recent.request.suffix(200))"
++                    Assistant said: "\(recent.reply.isEmpty ? "(working on it)" : String(recent.reply.prefix(200)))"
++                    Next sentence: \(prompt)
++                    """
++            }
++            let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 4)
++            guard let answer = try? await session.respond(to: prompt, options: options).content else { return false }
++            return answer.lowercased().contains("assistant")
++        }
++        #endif
++        return false
++    }
++
++    /// Things that can't be undone need the name, so a friend's remark or the TV can't trigger them.
++    static func needsName(_ text: String) -> Bool {
++        let words = Set(text.lowercased().split { !$0.isLetter }.map(String.init))
++        return !words.isDisjoint(with: ["delete", "erase", "buy", "purchase", "pay", "transfer", "checkout", "uninstall", "wipe"])
++    }
++}
+diff --git a/Sources/Glide/System/AnalyzerSpeechEngine.swift b/Sources/Glide/System/AnalyzerSpeechEngine.swift
+index 025fc95..a087a21 100644
+--- a/Sources/Glide/System/AnalyzerSpeechEngine.swift
++++ b/Sources/Glide/System/AnalyzerSpeechEngine.swift
+@@ -84,6 +84,7 @@ final class AnalyzerSpeechEngine: LiveSpeechEngine {
+         // The first analyzer is started before listening begins, so a failure falls back to SFSpeechRecognizer.
+         let transcriber = makeTranscriber(locale: supported)
+         let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
++        try? await analyzer.setContext(expectedWords)
+         try await analyzer.prepareToAnalyze(in: format)
+         engine.readResults(of: transcriber, generation: engine.generation)
+         do {
+@@ -102,6 +103,13 @@ final class AnalyzerSpeechEngine: LiveSpeechEngine {
+         SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+     }
+ 
++    /// The name is rare in ordinary speech: without this it is often heard as another word.
++    private static var expectedWords: AnalysisContext {
++        let context = AnalysisContext()
++        context.contextualStrings = [.general: ["Jarvis", "Hey Jarvis", "Jarvis, open", "Jarvis, close", "Jarvis, stop"]]
++        return context
++    }
++
+     private func readResults(of transcriber: SpeechTranscriber, generation: Int) {
+         let results = transcriber.results
+         resultsTask?.cancel()
+@@ -148,6 +156,7 @@ final class AnalyzerSpeechEngine: LiveSpeechEngine {
+         let format = self.format
+         Task { [weak self] in
+             do {
++                try? await analyzer.setContext(Self.expectedWords)
+                 try await analyzer.prepareToAnalyze(in: format)
+                 try await analyzer.start(inputSequence: stream)
+             } catch {
+diff --git b/Sources/Glide/System/HeadphoneOutput.swift b/Sources/Glide/System/HeadphoneOutput.swift
+new file mode 100644
+index 0000000..663450a
+--- /dev/null
++++ b/Sources/Glide/System/HeadphoneOutput.swift
+@@ -0,0 +1,42 @@
++import CoreAudio
++
++/// Whether sound currently plays through headphones, where the microphone can't pick up spoken replies.
++enum HeadphoneOutput {
++    static var isActive: Bool {
++        guard let device: AudioObjectID = read(AudioObjectID(kAudioObjectSystemObject),
++                                               kAudioHardwarePropertyDefaultOutputDevice, initial: 0),
++              device != kAudioObjectUnknown else { return false }
++        // The Mac's headphone jack reports the data source 'hdpn'.
++        if let source: UInt32 = read(device, kAudioDevicePropertyDataSource,
++                                     scope: kAudioObjectPropertyScopeOutput, initial: 0),
++           source == 0x6864_706E { return true }
++        return outputStreams(of: device).contains { stream in
++            let type: UInt32? = read(stream, kAudioStreamPropertyTerminalType, initial: 0)
++            return type == kAudioStreamTerminalTypeHeadphones
++        }
++    }
++
++    private static func read<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
++                                scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
++                                initial: T) -> T? {
++        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope,
++                                                 mElement: kAudioObjectPropertyElementMain)
++        var value = initial
++        var size = UInt32(MemoryLayout<T>.size)
++        let status = withUnsafeMutablePointer(to: &value) {
++            AudioObjectGetPropertyData(object, &address, 0, nil, &size, $0)
++        }
++        return status == noErr ? value : nil
++    }
++
++    private static func outputStreams(of device: AudioObjectID) -> [AudioObjectID] {
++        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
++                                                 mScope: kAudioObjectPropertyScopeOutput,
++                                                 mElement: kAudioObjectPropertyElementMain)
++        var size = UInt32(0)
++        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr, size > 0 else { return [] }
++        var streams = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
++        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &streams) == noErr else { return [] }
++        return streams
++    }
++}
+diff --git a/Sources/Glide/System/LegacySpeechEngine.swift b/Sources/Glide/System/LegacySpeechEngine.swift
+index 8fe9ce8..0c210ec 100644
+--- a/Sources/Glide/System/LegacySpeechEngine.swift
++++ b/Sources/Glide/System/LegacySpeechEngine.swift
+@@ -122,6 +122,7 @@ final class LegacySpeechEngine: LiveSpeechEngine {
+         request.requiresOnDeviceRecognition = preferOnDevice && recognizer.supportsOnDeviceRecognition
+         request.addsPunctuation = true
+         request.taskHint = .dictation
++        request.contextualStrings = ["Jarvis", "Hey Jarvis"]
+ 
+         let previousRequest = self.request
+         let previousTask = self.task
+diff --git b/Sources/Glide/System/MicrophoneChoice.swift b/Sources/Glide/System/MicrophoneChoice.swift
+new file mode 100644
+index 0000000..aff2653
+--- /dev/null
++++ b/Sources/Glide/System/MicrophoneChoice.swift
+@@ -0,0 +1,76 @@
++import AVFoundation
++
++/// Plays a 48 kHz mono sound file into the recognizer in real time instead of a microphone, then silence.
++/// For testing listening without sound in the room: `Glide --mic-file speech.wav`.
++final class FileMicrophone: @unchecked Sendable {
++    private let queue = DispatchQueue(label: "app.glide.file-mic", qos: .userInteractive)
++    private let file: AVAudioFile
++    private let onBuffer: @Sendable (AVAudioPCMBuffer) -> Void
++    private var timer: DispatchSourceTimer?
++
++    init?(path: String, onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void) {
++        guard let file = try? AVAudioFile(forReading: URL(fileURLWithPath: path)) else { return nil }
++        self.file = file
++        self.onBuffer = onBuffer
++    }
++
++    func start() {
++        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
++        timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(1))
++        timer.setEventHandler { [file, onBuffer] in
++            let frames = AVAudioFrameCount(file.processingFormat.sampleRate / 10)
++            guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames) else { return }
++            try? file.read(into: buffer, frameCount: frames)
++            if buffer.frameLength == 0 {
++                buffer.frameLength = frames
++                buffer.floatChannelData?[0].update(repeating: 0, count: Int(frames))
++            }
++            onBuffer(buffer)
++        }
++        self.timer = timer
++        timer.resume()
++    }
++
++    func stop() { timer?.cancel(); timer = nil }
++}
++
++/// Records the Mac's own microphone, whatever the system's input is. Uses a capture session because
++/// `AVAudioEngine` keeps the default device's format (e.g. AirPods) when pointed at another one.
++final class BuiltInMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
++    private let session = AVCaptureSession()
++    private let queue = DispatchQueue(label: "app.glide.built-in-mic", qos: .userInteractive)
++    private let onBuffer: @Sendable (AVAudioPCMBuffer) -> Void
++    private static let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
++
++    /// Nil when this Mac has no built-in microphone or it can't be opened.
++    init?(onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void) {
++        self.onBuffer = onBuffer
++        super.init()
++        let builtIn: Int32 = 0x626C_746E // 'bltn'
++        guard let device = AVCaptureDevice.DiscoverySession(deviceTypes: [.microphone], mediaType: .audio, position: .unspecified)
++            .devices.first(where: { $0.transportType == builtIn }),
++              let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else { return nil }
++        session.addInput(input)
++        let output = AVCaptureAudioDataOutput()
++        output.audioSettings = [
++            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1,
++            AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
++            AVLinearPCMIsNonInterleaved: false,
++        ]
++        output.setSampleBufferDelegate(self, queue: queue)
++        guard session.canAddOutput(output) else { return nil }
++        session.addOutput(output)
++    }
++
++    func start() { queue.async { [session] in session.startRunning() } }
++    func stop() { queue.async { [session] in session.stopRunning() } }
++
++    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
++        let frames = CMSampleBufferGetNumSamples(sampleBuffer)
++        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: Self.format, frameCapacity: AVAudioFrameCount(frames)) else { return }
++        buffer.frameLength = AVAudioFrameCount(frames)
++        guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sampleBuffer, at: 0, frameCount: Int32(frames),
++                                                           into: buffer.mutableAudioBufferList) == noErr else { return }
++        onBuffer(buffer)
++    }
++}
+diff --git b/Sources/Glide/System/NaturalVoice.swift b/Sources/Glide/System/NaturalVoice.swift
+new file mode 100644
+index 0000000..ba0c5d3
+--- /dev/null
++++ b/Sources/Glide/System/NaturalVoice.swift
+@@ -0,0 +1,88 @@
++import FluidAudio
++import Foundation
++import os
++
++/// Kokoro, a natural-sounding voice that runs on this Mac. The model is downloaded once.
++@MainActor
++final class NaturalVoice {
++    static let shared = NaturalVoice()
++    private static let voice = "bm_george"
++    private static let speed: Float = 1.05
++
++    private let log = Logger(subsystem: "app.glide", category: "natural-voice")
++    private let manager = KokoroAneManager(defaultVoice: NaturalVoice.voice, version: .v3)
++    private var loading: Task<Void, Never>?
++    private(set) var isReady = false
++
++    func prepare() {
++        guard !isReady, loading == nil else { return }
++        let started = Date()
++        loading = Task {
++            do {
++                try await manager.initialize(prewarm: .stages)
++                _ = try await manager.synthesize(text: "Ready.", speed: Self.speed)
++                isReady = true
++                log.info("Ready in \(Date().timeIntervalSince(started), privacy: .public) s")
++            } catch {
++                log.error("Couldn't load: \(error.localizedDescription, privacy: .public)")
++            }
++            loading = nil
++        }
++    }
++
++    func wav(for text: String) async throws -> Data {
++        Self.louder(try await manager.synthesize(text: text, speed: Self.speed))
++    }
++
++    /// Kokoro speaks quietly (about -25 dB on average). Brings 16-bit WAV speech to about -15 dB, rounding
++    /// off the peaks so they don't distort.
++    static func louder(_ wav: Data) -> Data {
++        guard let tag = wav.range(of: Data("data".utf8)), wav.count > tag.upperBound + 4 else { return wav }
++        let start = tag.upperBound + 4
++        let samples = wav[start...].withUnsafeBytes { raw in
++            (0..<raw.count / 2).map { Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: $0 * 2, as: Int16.self))) / 32_768 }
++        }
++        // Loudness of the speech itself, without the pauses.
++        let voiced = samples.filter { abs($0) > 0.01 }
++        guard !voiced.isEmpty else { return wav }
++        let rms = (voiced.reduce(0) { $0 + $1 * $1 } / Float(voiced.count)).squareRoot()
++        let gain = min(6, max(1, 0.2 / rms))
++        var result = Data(wav[..<start])
++        result.reserveCapacity(wav.count)
++        for sample in samples {
++            let x = sample * gain
++            let size = abs(x)
++            let limited = size <= 0.6 ? size : 0.6 + 0.37 * tanh((size - 0.6) / 0.37)
++            withUnsafeBytes(of: Int16((x < 0 ? -limited : limited) * 32_767).littleEndian) { result.append(contentsOf: $0) }
++        }
++        return result
++    }
++
++    /// What reads well aloud: no markdown, and one piece per sentence so the first starts sooner.
++    static func sentences(_ text: String) -> [String] {
++        let plain = text
++            .replacingOccurrences(of: #"https?://\S+"#, with: "the link", options: .regularExpression)
++            .replacingOccurrences(of: #"[*_`#>|]+"#, with: " ", options: .regularExpression)
++        var result: [String] = []
++        plain.enumerateSubstrings(in: plain.startIndex..., options: .bySentences) { sentence, _, _, _ in
++            let trimmed = (sentence ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
++            if trimmed.contains(where: { $0.isLetter || $0.isNumber }) { result.append(trimmed) }
++        }
++        return result
++    }
++
++    /// `Glide --say "text" out.wav`: writes the spoken text to a file and prints how long it took.
++    static func say(_ text: String, to path: String) async -> Int32 {
++        shared.prepare()
++        await shared.loading?.value
++        guard shared.isReady else { print("voice not available"); return 1 }
++        for (index, sentence) in sentences(text).enumerated() {
++            let started = Date()
++            guard let data = try? await shared.wav(for: sentence) else { print("failed: \(sentence)"); return 1 }
++            print(String(format: "%.0f ms, %.1f s of audio: ", Date().timeIntervalSince(started) * 1000,
++                         Double(data.count - 44) / 48_000), sentence)
++            try? data.write(to: URL(fileURLWithPath: index == 0 ? path : path + ".\(index).wav"))
++        }
++        return 0
++    }
++}
+diff --git a/Sources/Glide/System/ReplySpeaker.swift b/Sources/Glide/System/ReplySpeaker.swift
+index 1d10129..e593a25 100644
+--- a/Sources/Glide/System/ReplySpeaker.swift
++++ b/Sources/Glide/System/ReplySpeaker.swift
+@@ -1,5 +1,6 @@
+ import AVFoundation
+ import Combine
++import os
+ 
+ /// Reads the agent's replies aloud when "Speak replies" is on.
+ ///
+@@ -10,6 +11,7 @@ import Combine
+ final class ReplySpeaker {
+     private let settings: AppSettings
+     private let synthesizer = AVSpeechSynthesizer()
++    private let log = Logger(subsystem: "app.glide", category: "reply")
+     private var cachedVoice: (language: String, voice: AVSpeechSynthesisVoice?)?
+     private var subscriptions: Set<AnyCancellable> = []
+ 
+@@ -30,7 +32,47 @@ final class ReplySpeaker {
+             .store(in: &subscriptions)
+     }
+ 
+-    var isSpeaking: Bool { synthesizer.isSpeaking }
++    var isSpeaking: Bool { synthesizer.isSpeaking || playback != nil }
++
++    private var queue: [String] = []
++    /// When the current reply became audible.
++    private(set) var audibleSince: Date?
++    private var playback: Task<Void, Never>?
++    private var player: AVAudioPlayer?
++
++    /// Plays the queue sentence by sentence, preparing the next one while the current one plays.
++    private func startPlayback() {
++        guard playback == nil else { return }
++        playback = Task { [weak self] in
++            var next: Task<Data?, Never>?
++            while let self, !Task.isCancelled {
++                if next == nil {
++                    guard !self.queue.isEmpty else { break }
++                    next = Self.synthesis(of: self.queue.removeFirst())
++                }
++                let data = await next?.value
++                next = nil
++                guard !Task.isCancelled else { return }
++                guard let data, let player = try? AVAudioPlayer(data: data) else { continue }
++                self.player = player
++                player.play()
++                if self.audibleSince == nil {
++                    self.audibleSince = Date()
++                    self.log.info("Reply audible")
++                }
++                if !self.queue.isEmpty { next = Self.synthesis(of: self.queue.removeFirst()) }
++                while player.isPlaying, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(30)) }
++                guard !Task.isCancelled else { return }
++            }
++            self?.player = nil
++            self?.playback = nil
++            self?.audibleSince = nil
++        }
++    }
++
++    private static func synthesis(of sentence: String) -> Task<Data?, Never> {
++        Task { try? await NaturalVoice.shared.wav(for: sentence) }
++    }
+ 
+     /// Speaks `text`, cutting off anything still being spoken. Does nothing when replies are muted.
+     func speak(_ text: String) {
+@@ -38,9 +80,16 @@ final class ReplySpeaker {
+         let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines)
+         guard !spoken.isEmpty else { return }
+ 
++        if settings.jarvisMode, NaturalVoice.shared.isReady {
++            queue += NaturalVoice.sentences(spoken)
++            startPlayback()
++            return
++        }
++
+         stop()
+         let utterance = AVSpeechUtterance(string: spoken)
+-        utterance.voice = voice(for: speechLanguage)
++        utterance.voice = settings.jarvisMode ? (Self.jarvisVoice() ?? voice(for: speechLanguage)) : voice(for: speechLanguage)
++        if settings.jarvisMode { utterance.pitchMultiplier = 0.92 }
+         // A touch quicker than the default: replies are short status lines.
+         utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, AVSpeechUtteranceDefaultSpeechRate * 1.1)
+         utterance.prefersAssistiveTechnologySettings = true
+@@ -48,6 +97,16 @@ final class ReplySpeaker {
+     }
+ 
+     func stop() {
++        queue = []
++        audibleSince = nil
++        playback?.cancel()
++        playback = nil
++        if let player {
++            // A very short fade: cutting speech dead makes a click.
++            player.setVolume(0, fadeDuration: 0.06)
++            Task { try? await Task.sleep(for: .milliseconds(80)); player.stop() }
++        }
++        player = nil
+         if synthesizer.isSpeaking || synthesizer.isPaused {
+             synthesizer.stopSpeaking(at: .immediate)
+         }
+@@ -55,6 +114,13 @@ final class ReplySpeaker {
+ 
+     // MARK: - Voice selection
+ 
++    /// The best installed copy of the British male voice Daniel (Enhanced or Premium if downloaded).
++    private static func jarvisVoice() -> AVSpeechSynthesisVoice? {
++        AVSpeechSynthesisVoice.speechVoices()
++            .filter { $0.language == "en-GB" && $0.name.hasPrefix("Daniel") }
++            .max { $0.quality.rawValue < $1.quality.rawValue }
++    }
++
+     /// BCP-47 language for speech: the voice locale setting, or the system language.
+     private var speechLanguage: String {
+         let identifier = settings.voiceLocale.trimmingCharacters(in: .whitespacesAndNewlines)
+diff --git a/Sources/Glide/System/SpeechAudioSink.swift b/Sources/Glide/System/SpeechAudioSink.swift
+index fdef776..3583fb4 100644
+--- a/Sources/Glide/System/SpeechAudioSink.swift
++++ b/Sources/Glide/System/SpeechAudioSink.swift
+@@ -1,4 +1,5 @@
+ import AVFoundation
++import os
+ import Foundation
+ import GlideCore
+ 
+@@ -47,6 +48,7 @@ final class SpeechAudioSink: @unchecked Sendable {
+ 
+     /// Called on the tap's thread for every captured buffer.
+     func consume(_ buffer: AVAudioPCMBuffer) {
++        measureRate(buffer)
+         let windows = Self.windowLevels(of: buffer)
+         let windowFrames = Self.windowFrames(for: buffer.format)
+         let now = ProcessInfo.processInfo.systemUptime
+@@ -89,6 +91,23 @@ final class SpeechAudioSink: @unchecked Sendable {
+         }
+     }
+ 
++    // Only touched on the tap's thread.
++    private var framesSeen = 0
++    private var firstBufferAt: TimeInterval?
++    private var rateLogged = false
++
++    /// Logs once whether the microphone really delivers the rate it claims: if not, speech is garbled.
++    private func measureRate(_ buffer: AVAudioPCMBuffer) {
++        guard !rateLogged else { return }
++        let now = ProcessInfo.processInfo.systemUptime
++        guard let start = firstBufferAt else { firstBufferAt = now; return }
++        framesSeen += Int(buffer.frameLength)
++        guard now - start > 10 else { return }
++        rateLogged = true
++        Logger(subsystem: "app.glide", category: "speech")
++            .info("Microphone delivers \(Int(Double(self.framesSeen) / (now - start)), privacy: .public) of \(Int(buffer.format.sampleRate), privacy: .public) samples a second")
++    }
++
+     private static func windowFrames(for format: AVAudioFormat) -> Int {
+         max(1, Int(format.sampleRate * levelInterval))
+     }
+@@ -204,6 +223,14 @@ final class UtteranceRecorder: @unchecked Sendable {
+         return ring.samples(in: range)
+     }
+ 
++    /// The last `seconds` of audio, whatever utterance it belongs to.
++    func recent(seconds: Double) -> [Float]? {
++        lock.lock()
++        defer { lock.unlock() }
++        let end = ring.totalWritten
++        return ring.samples(in: max(ring.oldestAvailable, end - Int64(seconds * Double(Self.sampleRate)))..<end)
++    }
++
+     /// Starts a new utterance at the current position (listening started).
+     func restart() {
+         lock.lock()
+diff --git a/Sources/Glide/System/SpeechListener.swift b/Sources/Glide/System/SpeechListener.swift
+index 53b6242..ce8e93d 100644
+--- a/Sources/Glide/System/SpeechListener.swift
++++ b/Sources/Glide/System/SpeechListener.swift
+@@ -71,13 +71,31 @@ final class SpeechListener: SpeechListening {
+ 
+     var onPartial: ((String) -> Void)?
+     var onUtterance: ((String) -> Void)?
++    /// Replaces `onUtterance` when set: the final text, Apple's live text and the audio it came from.
++    var onSpoken: ((_ text: String, _ appleText: String, _ audio: [Float]?) -> Void)?
++    /// Utterances whose live text this refuses are dropped before any further work.
++    var shouldDeliver: ((String) -> Bool)?
++    /// How long a silence ends this utterance, given the usual pause.
++    var pauseAfter: ((String, TimeInterval) -> TimeInterval)?
++    /// How long audible speech may hold back an utterance whose words have stopped arriving.
++    var holdAfter: ((String) -> TimeInterval)?
+     var onLevel: ((Float) -> Void)?
+     var onError: ((String) -> Void)?
+ 
+     private(set) var isListening = false
++    /// When the microphone last delivered sound data (silence included).
++    private(set) var lastAudioAt = Date()
++    /// When the recognizer last produced new words.
++    private(set) var lastTextAt = Date()
++    /// Loudest level since last asked (0...1), for the log.
++    private var peakLevel: Float = 0
++    func takePeakLevel() -> Float { defer { peakLevel = 0 }; return peakLevel }
++    func heardVoice(within seconds: TimeInterval) -> Bool { audioSink?.heardVoice(within: seconds) ?? false }
++
++    func recentAudio(seconds: Double) -> [Float]? { recorder?.recent(seconds: seconds) }
+ 
+     private enum Tuning {
+-        static let engineRestartAttempts = 4
++        static let engineRestartAttempts = 15
+         static let engineRestartDelay: Duration = .milliseconds(300)
+         /// Lower bound for the commit pause, whatever the setting says.
+         static let minimumCommitPause: TimeInterval = 0.25
+@@ -90,8 +108,12 @@ final class SpeechListener: SpeechListening {
+     private let settings: AppSettings
+     private let voiceModel: VoiceModelStore
+     private let log = Logger(subsystem: "app.glide", category: "speech")
+-    private let engine = AVAudioEngine()
++    /// Replaced on every start: a reused engine keeps the previous device's format, which fails
++    /// when the input changes (e.g. from the 44.1 kHz built-in mic to 24 kHz AirPods).
++    private var engine = AVAudioEngine()
+ 
++    private var builtInMicrophone: BuiltInMicrophone?
++    private var fileMicrophone: FileMicrophone?
+     private var recognizer: LiveSpeechEngine?
+     private var audioSink: SpeechAudioSink?
+     /// Records audio for the on-device model; nil when Apple's text is used anyway.
+@@ -156,7 +178,7 @@ final class SpeechListener: SpeechListening {
+             recognizer.end()
+             return
+         }
+-        let recorder = modelLanguage == nil ? nil : UtteranceRecorder()
++        let recorder = modelLanguage == nil && onSpoken == nil ? nil : UtteranceRecorder()
+         self.recorder = recorder
+         self.modelLanguage = modelLanguage
+         do {
+@@ -170,11 +192,8 @@ final class SpeechListener: SpeechListening {
+ 
+         self.recognizer = recognizer
+         isListening = true
+-        configurationObserver = NotificationCenter.default.addObserver(
+-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+-        ) { [weak self] _ in
+-            MainActor.assumeIsolated { self?.restartAudioEngine(attempt: 1) }
+-        }
++        lastTextAt = Date()
++        lastAudioAt = Date()
+         connect(recognizer)
+     }
+ 
+@@ -190,8 +209,16 @@ final class SpeechListener: SpeechListening {
+         if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
+         configurationObserver = nil
+ 
+-        engine.stop()
+-        engine.inputNode.removeTap(onBus: 0)
++        if let fileMicrophone {
++            fileMicrophone.stop()
++            self.fileMicrophone = nil
++        } else if let builtInMicrophone {
++            builtInMicrophone.stop()
++            self.builtInMicrophone = nil
++        } else {
++            engine.stop()
++            engine.inputNode.removeTap(onBus: 0)
++        }
+         recognizer?.end()
+         recognizer = nil
+         audioSink?.setConsumer(nil)
+@@ -214,6 +241,23 @@ final class SpeechListener: SpeechListening {
+         if !pending.isEmpty { deliver(appleText: pending, audio: audio, language: language) }
+     }
+ 
++    /// The words of the current utterance so far.
++    var pendingText: String { uncommittedText }
++
++    /// Sends the current utterance without waiting for a pause.
++    func commitNow() {
++        commitTimer?.cancel()
++        commitUncommittedText()
++    }
++
++    /// Forgets the words heard so far, so what is said next stands alone.
++    func startOver() {
++        guard isListening else { return }
++        _ = recorder?.takeUtterance()
++        resetTranscript()
++        recognizer?.startNextUtterance()
++    }
++
+     // MARK: - Setup
+ 
+     /// SpeechAnalyzer when it can serve the language now (macOS 26+), else `SFSpeechRecognizer`. If
+@@ -268,8 +312,38 @@ final class SpeechListener: SpeechListening {
+ 
+     /// Installs the input tap (with a fresh sink) and starts the engine.
+     private func startAudioEngine() throws {
++        if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
++        configurationObserver = nil
++        builtInMicrophone?.stop()
++        builtInMicrophone = nil
++        fileMicrophone?.stop()
++        fileMicrophone = nil
++        if let path = DebugOptions.value(after: "--mic-file", in: CommandLine.arguments) {
++            let sink = SpeechAudioSink(recorder: recorder, levelHandler: Self.levelHandler(for: self))
++            guard let microphone = FileMicrophone(path: path, onBuffer: { sink.consume($0) }) else {
++                throw SpeechListenerError.audioEngineFailed("can't read \(path)")
++            }
++            microphone.start()
++            fileMicrophone = microphone
++            audioSink = sink
++            log.info("Microphone: file")
++            return
++        }
++        if settings.useMacMicrophone {
++            let sink = SpeechAudioSink(recorder: recorder, levelHandler: Self.levelHandler(for: self))
++            if let microphone = BuiltInMicrophone(onBuffer: { sink.consume($0) }) {
++                microphone.start()
++                builtInMicrophone = microphone
++                audioSink = sink
++                log.info("Microphone: built-in")
++                return
++            }
++            log.error("Built-in microphone unavailable: using the system's")
++        }
++        engine = AVAudioEngine()
+         let input = engine.inputNode
+         let format = input.outputFormat(forBus: 0)
++        log.info("Microphone: system default, \(format.sampleRate, privacy: .public) Hz")
+         guard format.channelCount > 0, format.sampleRate > 0 else { throw SpeechListenerError.noInputDevice }
+ 
+         let sink = SpeechAudioSink(recorder: recorder, levelHandler: Self.levelHandler(for: self))
+@@ -285,6 +359,22 @@ final class SpeechListener: SpeechListening {
+             throw SpeechListenerError.audioEngineFailed(error.localizedDescription)
+         }
+         audioSink = sink
++        configurationObserver = NotificationCenter.default.addObserver(
++            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
++        ) { [weak self] _ in
++            MainActor.assumeIsolated { self?.scheduleEngineRestart(attempt: 1) }
++        }
++    }
++
++    /// Restarts after a short delay, so a burst of changes (Bluetooth switching to its microphone
++    /// profile) causes one restart.
++    private func scheduleEngineRestart(attempt: Int) {
++        engineRestartTimer?.cancel()
++        engineRestartTimer = Task { [weak self] in
++            try? await Task.sleep(for: Tuning.engineRestartDelay)
++            guard !Task.isCancelled else { return }
++            self?.restartAudioEngine(attempt: attempt)
++        }
+     }
+ 
+     /// Handles `AVAudioEngineConfigurationChange` (input device or sample rate changed): the
+@@ -307,11 +397,7 @@ final class SpeechListener: SpeechListening {
+                 return
+             }
+             // Right after a route change the new device can briefly report no format; retry shortly.
+-            engineRestartTimer = Task { [weak self] in
+-                try? await Task.sleep(for: Tuning.engineRestartDelay)
+-                guard !Task.isCancelled else { return }
+-                self?.restartAudioEngine(attempt: attempt + 1)
+-            }
++            scheduleEngineRestart(attempt: attempt + 1)
+         }
+     }
+ 
+@@ -323,6 +409,7 @@ final class SpeechListener: SpeechListening {
+         uncommittedText = full
+         if full != lastDeliveredPartial {
+             lastDeliveredPartial = full
++            lastTextAt = Date()
+             onPartial?(full)
+         }
+         // Punctuation and capitalization that the recognizer adds after the fact are not new
+@@ -342,13 +429,15 @@ final class SpeechListener: SpeechListening {
+ 
+     private func scheduleCommit() {
+         commitTimer?.cancel()
+-        let pause = max(Tuning.minimumCommitPause, settings.voiceCommitPause)
++        let usual = max(Tuning.minimumCommitPause, settings.voiceCommitPause)
++        let pause = pauseAfter?(uncommittedText, usual) ?? usual
+         commitTimer = Task { [weak self] in
+             try? await Task.sleep(for: .seconds(pause))
+             // Live results lag the audio. If the microphone still hears speech, the user has
+             // started the next words and committing now would cut them; wait for their words
+             // (which reschedule this timer) or for real quiet.
+-            let holdUntil = ProcessInfo.processInfo.systemUptime + Tuning.maxCommitHold
++            let hold = self.flatMap { $0.holdAfter?($0.uncommittedText) } ?? Tuning.maxCommitHold
++            let holdUntil = ProcessInfo.processInfo.systemUptime + hold
+             while !Task.isCancelled, ProcessInfo.processInfo.systemUptime < holdUntil, self?.isHearingSpeech == true {
+                 try? await Task.sleep(for: .milliseconds(80))
+             }
+@@ -376,18 +465,27 @@ final class SpeechListener: SpeechListening {
+     /// Sends a committed utterance: with Apple's text at once, or after asking the on-device model
+     /// (at most `FinalTranscriptDecision.deadline`). Keeps the order utterances were spoken in.
+     private func deliver(appleText: String, audio: [Float]?, language: String?) {
++        if let shouldDeliver, !shouldDeliver(appleText) {
++            // One or two words may be the name misheard: note them to improve the matching. Longer speech isn't logged.
++            let words = appleText.split(separator: " ").count
++            log.info("Dropped \(words, privacy: .public) words without the name \(words <= 2 ? appleText : "", privacy: .public)")
++            onPartial?("")
++            return
++        }
++        // For recognizing the voice, recent audio will do when the utterance's own is too long to keep.
++        let voiceAudio = onSpoken == nil ? nil : (audio ?? recorder?.recent(seconds: 8))
+         guard let language else {
+             if deliveryTail == nil {
+-                emitUtterance(appleText) // Nothing pending: send synchronously, as before.
++                emitUtterance(appleText, appleText, voiceAudio) // Nothing pending: send synchronously, as before.
+             } else {
+-                enqueueDelivery { appleText }
++                enqueueDelivery(appleText, voiceAudio) { appleText }
+             }
+             return
+         }
+         let seconds = Double(audio?.count ?? 0) / Double(UtteranceRecorder.sampleRate)
+         let voiceModel = self.voiceModel
+         let log = self.log
+-        enqueueDelivery {
++        enqueueDelivery(appleText, voiceAudio) {
+             let outcome: ModelTranscriptOutcome
+             if let audio {
+                 outcome = await voiceModel.transcribe(audio, language: language)
+@@ -403,12 +501,12 @@ final class SpeechListener: SpeechListening {
+     }
+ 
+     /// Works out an utterance's text (which may wait for the model) and sends it after every earlier one.
+-    private func enqueueDelivery(_ text: @escaping @MainActor () async -> String) {
++    private func enqueueDelivery(_ appleText: String, _ audio: [Float]?, _ text: @escaping @MainActor () async -> String) {
+         let previous = deliveryTail
+         let task = Task { @MainActor [weak self] in
+             let final = await text()
+             await previous?.value
+-            self?.emitUtterance(final)
++            self?.emitUtterance(final, appleText, audio)
+         }
+         deliveryTail = task
+         Task { @MainActor [weak self] in
+@@ -417,9 +515,9 @@ final class SpeechListener: SpeechListening {
+         }
+     }
+ 
+-    private func emitUtterance(_ text: String) {
++    private func emitUtterance(_ text: String, _ appleText: String, _ audio: [Float]?) {
+         guard !text.isEmpty else { return }
+-        onUtterance?(text)
++        if let onSpoken { onSpoken(text, appleText, audio) } else { onUtterance?(text) }
+         // The panel clears the live words when an utterance arrives: show what's been said since.
+         onPartial?(isListening ? lastDeliveredPartial : "")
+     }
+@@ -439,6 +537,8 @@ final class SpeechListener: SpeechListening {
+ 
+     private func deliverLevel(_ level: Float) {
+         guard isListening else { return }
++        lastAudioAt = Date()
++        peakLevel = max(peakLevel, level)
+         onLevel?(level)
+     }
+ 
+diff --git b/Sources/Glide/System/VoiceID.swift b/Sources/Glide/System/VoiceID.swift
+new file mode 100644
+index 0000000..0b26662
+--- /dev/null
++++ b/Sources/Glide/System/VoiceID.swift
+@@ -0,0 +1,92 @@
++import FluidAudio
++import Foundation
++import os
++
++/// Tells the user's voice from other people's, on this Mac: compares a voiceprint (CAM++ embedding) of
++/// each request with the one learned from the user. Only the voiceprint is stored, never audio.
++@MainActor
++final class VoiceID {
++    static let shared = VoiceID()
++    /// Cosine similarity needed to count as the same person.
++    /// Short commands score lower than long sentences, so this is set low.
++    static let threshold: Float = 0.40
++    static let sampleRate = 16_000
++
++    private static let key = "voiceprint"
++    private let log = Logger(subsystem: "app.glide", category: "voice-id")
++    private var loading: Task<CampPlusEmbedder, Error>?
++
++    var voiceprint: [Float]? {
++        (UserDefaults.standard.array(forKey: Self.key) as? [NSNumber])?.map(\.floatValue)
++    }
++    var isEnrolled: Bool { voiceprint?.count == CampPlusEmbedder.embeddingDim }
++
++    func forget() { UserDefaults.standard.removeObject(forKey: Self.key) }
++
++    func save(_ samples: [[Float]]) {
++        guard let mean = Self.mean(samples) else { return }
++        UserDefaults.standard.set(mean.map { NSNumber(value: $0) }, forKey: Self.key)
++        log.info("Voiceprint saved from \(samples.count, privacy: .public) samples")
++    }
++
++    func prepare() { _ = loader() }
++
++    private func loader() -> Task<CampPlusEmbedder, Error> {
++        if let loading { return loading }
++        let task = Task { try await CampPlusEmbedder.load() }
++        loading = task
++        return task
++    }
++
++    /// The voiceprint of a clip, or nil when it holds too little speech or the model isn't available.
++    func embed(_ audio: [Float], minimumSeconds: Double) async -> [Float]? {
++        var speech = Self.speechOnly(audio)
++        guard Double(speech.count) >= minimumSeconds * Double(Self.sampleRate) else { return nil }
++        // Very short clips give unstable voiceprints: repeat them up to 3 seconds.
++        let clip = speech
++        while speech.count < 3 * Self.sampleRate { speech += clip }
++        do {
++            return try await loader().value.embed(audio: Array(speech.suffix(12 * Self.sampleRate)))
++        } catch {
++            loading = nil // Try again next time (e.g. the download failed offline).
++            log.error("Voiceprint failed: \(error.localizedDescription, privacy: .public)")
++            return nil
++        }
++    }
++
++    /// Whether the enrolled user is speaking. Anything that can't be checked counts as someone else.
++    func isUser(_ audio: [Float]?) async -> Bool {
++        guard let voiceprint, let audio, let candidate = await embed(audio, minimumSeconds: 0.4) else { return false }
++        let score = CampPlusEmbedder.cosine(voiceprint, candidate)
++        log.info("Voice match \(score, privacy: .public)")
++        return score >= Self.threshold
++    }
++
++    static func mean(_ samples: [[Float]]) -> [Float]? {
++        guard var sum = samples.first else { return nil }
++        for sample in samples.dropFirst() { for i in sum.indices { sum[i] += sample[i] } }
++        let norm = max(sum.reduce(0) { $0 + $1 * $1 }.squareRoot(), 1e-9)
++        return sum.map { $0 / norm }
++    }
++
++    /// Drops the quiet parts, judged against the loudest part of the clip.
++    static func speechOnly(_ audio: [Float]) -> [Float] {
++        let size = sampleRate / 33
++        let frames = stride(from: 0, to: audio.count - size, by: size).map { audio[$0..<$0 + size] }
++        let levels = frames.map { ($0.reduce(0) { $0 + $1 * $1 } / Float(size)).squareRoot() }
++        guard let peak = levels.max(), peak > 0.001 else { return [] }
++        return zip(frames, levels).filter { $0.1 > peak * 0.08 }.flatMap { Array($0.0) }
++    }
++
++    /// `Glide --voice-id a.wav b.wav …`: prints how alike each file's voice is to the first one's.
++    static func compare(files: [String]) async -> Int32 {
++        var first: [Float]?
++        for file in files {
++            guard let audio = try? AudioConverter(sampleRate: Double(sampleRate)).resampleAudioFile(URL(fileURLWithPath: file)),
++                  let print1 = await shared.embed(audio, minimumSeconds: 0.4) else { print("\(file): failed"); return 1 }
++            if first == nil { first = print1 }
++            print(String(format: "%.3f", CampPlusEmbedder.cosine(first!, print1)), (file as NSString).lastPathComponent)
++        }
++        return 0
++    }
++}
+diff --git a/Sources/Glide/UI/SettingsWindowController.swift b/Sources/Glide/UI/SettingsWindowController.swift
+index b43c18b..a047a1b 100644
+--- a/Sources/Glide/UI/SettingsWindowController.swift
++++ b/Sources/Glide/UI/SettingsWindowController.swift
+@@ -203,6 +203,7 @@ private struct SettingsView: View {
+             }
+             Toggle("Pause when I use the mouse or keyboard", isOn: $settings.pauseOnUserInput)
+             Toggle("Run simple requests instantly (“open Safari”, “new tab”, “scroll down”)", isOn: $settings.instantCommands)
++            Toggle("Auto-approve everything (never ask before sending, buying, deleting or quitting)", isOn: $settings.autoApprove)
+             Toggle("Keep drawings after a task", isOn: $settings.keepAnnotations)
+         }
+     }
+@@ -229,6 +230,12 @@ private struct SettingsView: View {
+                 }
+             }
+             Toggle("Speak replies", isOn: $settings.speakReplies)
++            Toggle("Listen through the Mac's microphone (applies next time the mic turns on)", isOn: $settings.useMacMicrophone)
++            Toggle("Jarvis mode: always listen for “Jarvis”", isOn: $settings.jarvisMode)
++            if settings.jarvisMode {
++                Toggle("Also act without “Jarvis” when I’m clearly talking to it (judged on this Mac)", isOn: $settings.openListening)
++                Toggle("Only my voice (say “Jarvis, learn my voice” to teach it)", isOn: $settings.onlyMyVoice)
++            }
+         } header: {
+             Text("Voice")
+         } footer: {
+diff --git b/Sources/GlideCore/WakeWord.swift b/Sources/GlideCore/WakeWord.swift
+new file mode 100644
+index 0000000..1b381d0
+--- /dev/null
++++ b/Sources/GlideCore/WakeWord.swift
+@@ -0,0 +1,130 @@
++import Foundation
++
++/// Finds "Jarvis" in what was said, so everything else can be ignored. Pure text logic.
++public enum WakeWord {
++    public enum Match: Equatable, Sendable {
++        /// The name alone ("Hey Jarvis"): the request comes next.
++        case called
++        /// The name with a request ("Jarvis, open Safari").
++        case command(String)
++    }
++
++    private static let names: Set<String> = ["jarvis", "jervis", "jarvus", "jarvas", "jarves"]
++    /// What a recognizer may write for the name; worth a second look by the better model.
++    private static let soundalikes: Set<String> = ["travis", "davis", "jarvi", "jar", "service", "harvest", "charvis"]
++    private static let greetings: Set<String> = ["hey", "hi", "hello", "ok", "okay", "yo", "please", "and", "so", "um", "uh"]
++
++    /// The name, or what a recognizer makes of it ("Javis", "Charvis", "Travis").
++    static func isName(_ word: String) -> Bool {
++        if names.contains(word) || ["travis", "darius", "jarius", "darvis", "jairus"].contains(word) { return true }
++        guard (5...8).contains(word.count), let first = word.first, "jgc".contains(first),
++              !["jars", "java", "jarvi", "canvas", "carves", "curves", "carvings", "carving"].contains(word) else { return false }
++        return distance(word, "jarvis") <= (first == "j" ? 2 : 1)
++            || (word.hasPrefix("ch") && distance(String(word.dropFirst()), "harvis") <= 1)
++    }
++
++    /// Levenshtein distance.
++    private static func distance(_ a: String, _ b: String) -> Int {
++        let a = Array(a), b = Array(b)
++        var row = Array(0...b.count)
++        for i in 1...max(a.count, 1) where i <= a.count {
++            var previous = row[0]
++            row[0] = i
++            for j in 1...b.count {
++                let current = row[j]
++                row[j] = min(row[j] + 1, row[j - 1] + 1, previous + (a[i - 1] == b[j - 1] ? 0 : 1))
++                previous = current
++            }
++        }
++        return row[b.count]
++    }
++
++    private struct Word { let text: String; let range: Range<String.Index> }
++
++    private static func words(in text: String) -> [Word] {
++        var result: [Word] = []
++        text.enumerateSubstrings(in: text.startIndex..., options: .byWords) { sub, range, _, _ in
++            var word = (sub ?? "").lowercased()
++            for suffix in ["'s", "’s"] where word.hasSuffix(suffix) { word.removeLast(suffix.count) }
++            result.append(Word(text: word, range: range))
++        }
++        return result
++    }
++
++    private static let requestStarts: Set<String> = [
++        "open", "close", "play", "pause", "search", "find", "go", "click", "type", "write", "show", "scroll", "stop",
++        "cancel", "quit", "launch", "what's", "turn", "create", "take", "copy", "paste", "press", "select",
++    ]
++
++    /// The name anywhere at all.
++    public static func hasName(_ text: String) -> Bool { words(in: text).contains { isName($0.text) } }
++
++    public static func mightContain(_ text: String) -> Bool {
++        words(in: text).contains { isName($0.text) || soundalikes.contains($0.text) }
++    }
++
++    /// The name counts when it addresses someone: at the start, after a greeting or punctuation, or as
++    /// the last word. "I told Jarvis about it" does not. The last such mention wins.
++    public static func match(_ text: String) -> Match? {
++        let all = words(in: text)
++        for index in all.indices.reversed() where isName(all[index].text) {
++            let after = clean(String(text[all[index].range.upperBound...]))
++            let gap = index == 0 ? "" : String(text[all[index - 1].range.upperBound..<all[index].range.lowerBound])
++            let addressed = index == 0 || greetings.contains(all[index - 1].text)
++                || gap.contains { ".,!?;:\n…".contains($0) }
++            // In the middle of other talk: "… Jarvis open Safari".
++            let next = index + 1 < all.count ? all[index + 1].text : ""
++            if !addressed, requestStarts.contains(next) { return .command(after) }
++            if addressed, !after.isEmpty { return .command(after) }
++            if after.isEmpty {
++                // Name last: the request is the sentence before it, if there is one.
++                let before = String(text[..<all[index].range.lowerBound])
++                    .trimmingCharacters(in: CharacterSet(charactersIn: " ,;:.!?\n"))
++                let sentence = before.split(whereSeparator: { ".!?\n".contains($0) }).last.map(String.init) ?? ""
++                let meaningful = words(in: sentence).contains { !greetings.contains($0.text) }
++                return meaningful ? .command(clean(sentence)) : .called
++            }
++        }
++        return nil
++    }
++
++    private static func clean(_ text: String) -> String {
++        text.trimmingCharacters(in: CharacterSet(charactersIn: " ,;:.!?-–—\n…"))
++    }
++
++    /// Words a request doesn't end with: the speaker is still thinking.
++    private static let unfinished: Set<String> = [
++        "open", "close", "search", "find", "go", "click", "type", "write", "send", "play", "show", "tell", "make",
++        "create", "put", "add", "move", "turn", "set", "look", "check", "the", "a", "an", "my", "your", "this's",
++        "to", "for", "of", "in", "on", "at", "with", "from", "about", "and", "or", "then", "but", "so", "because",
++        "can", "you", "could", "would", "please", "i", "want", "need", "is", "are", "what", "how", "um", "uh", "called",
++        "if", "when", "while", "which", "also", "like", "after", "before", "by", "its", "their", "some", "as", "into",
++        "maybe", "should", "will", "was", "were", "using", "sure", "next", "first", "hmm",
++    ]
++
++    /// How long a silence ends what was said: longer while it sounds unfinished, so a pause for thought
++    /// doesn't send half a request.
++    public static func pause(after text: String, normal: Double) -> Double {
++        let request: String
++        switch match(text) {
++        case .called: return max(normal, 1.3) // "Jarvis…": the request usually follows.
++        case .command(let command): request = command
++        case nil: request = text
++        }
++        if isStop(request) { return min(normal, 0.5) }
++        let all = words(in: request)
++        if let last = all.last, unfinished.contains(last.text) { return max(normal, 3.0) }
++        // Someone explaining something long stops to think and breathe; short commands stay quick.
++        return all.count <= 5 ? max(normal, 1.2) : max(normal, 2.2)
++    }
++
++    public static func isStop(_ command: String) -> Bool {
++        ["stop", "stop it", "stop that", "cancel", "cancel that", "never mind", "nevermind", "quiet", "be quiet", "enough"]
++            .contains(clean(command).lowercased())
++    }
++
++    public static func isLearnVoice(_ command: String) -> Bool {
++        let text = command.lowercased()
++        return ["learn my voice", "remember my voice", "relearn my voice", "train my voice"].contains { text.contains($0) }
++    }
++}
